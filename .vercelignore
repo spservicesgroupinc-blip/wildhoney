@@ -8,6 +8,10 @@
 !/404.html
 !/spa.css
 !/spa.js
+!/booking-config.js
+!/booking-logic.js
+!/booking.js
+!/booking.css
 !/assets
 /assets/*
 !/assets/*.png
