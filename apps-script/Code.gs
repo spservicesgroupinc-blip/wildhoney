@@ -10,7 +10,11 @@
  * - POST { action: "cancel", ... }                  -> Self-cancel booking (token or email verified) + remove Calendar event
  * - setupWildHoneySpa()                             -> One-click sheet setup (all 78 Wild Honey Spa services + Carrie & Amber)
  *
- * DEPLOYMENT STEPS:
+ * EMAIL UPDATE FOR AN EXISTING SITE:
+ * Replace Code.gs only. Run checkEmailSetup once, then deploy a new version.
+ * Do NOT rerun setupWildHoneySpa on an existing installation. It resets the menu and schedules.
+ *
+ * FIRST INSTALL ONLY:
  * 1. Open your Google Sheet -> Extensions -> Apps Script.
  * 2. Replace the entire contents of Code.gs with this file and press Ctrl+S / Cmd+S.
  * 3. Select `setupWildHoneySpa` in the top toolbar and click Run (grant Sheets, Calendar, Drive, Mail permissions).
@@ -372,8 +376,8 @@ function handleBook_(body) {
       '', // cancelReason
     ]);
 
-    // Send best-effort confirmation email to client
-    sendBookingConfirmationEmail_(config, {
+    SpreadsheetApp.flush();
+    const emailSent = sendClientReceipt_('book', {
       bookingId: bookingId,
       cancelToken: cancelToken,
       clientName: clientName,
@@ -383,7 +387,6 @@ function handleBook_(body) {
       price: service.price,
       durationMins: service.durationMins,
       startDate: startDate,
-      tz: tz,
       waiverRequired: service.requiresWaiver,
     });
 
@@ -396,6 +399,7 @@ function handleBook_(body) {
       serviceName: service.name,
       staffName: staff.name,
       calendarEventId: calendarEventId,
+      emailSent: emailSent,
     };
   } finally {
     lock.releaseLock();
@@ -407,6 +411,16 @@ function handleBook_(body) {
 // ============================================================================
 
 function handleSubmitWaiver_(body) {
+  const lock = LockService.getScriptLock();
+  lock.waitLock(15000);
+  try {
+    return saveBookingWaiver_(body);
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function saveBookingWaiver_(body) {
   const bookingId = String(body.bookingId || '').trim();
   const signerName = String(body.signerName || '').trim();
   const signatureDataUrl = String(body.signatureDataUrl || '');
@@ -433,6 +447,7 @@ function handleSubmitWaiver_(body) {
     }
   }
 
+  const booking = waiverBooking_(ss, bookingId);
   const waiverId = 'WV-' + Utilities.getUuid().slice(0, 8).toUpperCase();
   const signedAtIso = new Date().toISOString();
   const signatureFileUrl = saveSignatureToDrive_(signatureDataUrl, waiverId + '-' + bookingId + '-' + signerName);
@@ -447,13 +462,18 @@ function handleSubmitWaiver_(body) {
     signatureFileUrl,
   ]);
 
-  // Mark waiverSigned = true on matching Bookings row
-  markBookingWaiverSigned_(ss, bookingId);
+  booking.signedCell.setValue(true);
+  SpreadsheetApp.flush();
+  const emailSent = sendClientReceipt_('waiver', {
+    bookingId: booking.bookingId, clientEmail: booking.clientEmail, clientName: booking.clientName,
+    waiverId: waiverId, signedAtIso: signedAtIso,
+  });
 
   return {
     waiverId: waiverId,
     bookingId: bookingId,
     signedAtIso: signedAtIso,
+    emailSent: emailSent,
     signatureFileUrl: signatureFileUrl,
   };
 }
@@ -526,8 +546,13 @@ function handleSubmitIntake_(body) {
     signatureFileUrl,
   ]);
 
+  SpreadsheetApp.flush();
+  const emailSent = sendClientReceipt_('intake', {
+    intakeId: intakeId, submittedAtIso: submittedAtIso, clientEmail: clientEmail, clientName: clientName,
+  });
   return {
     intakeId: intakeId,
+    emailSent: emailSent,
     submittedAtIso: submittedAtIso,
     clientName: clientName,
     signatureFileUrl: signatureFileUrl,
@@ -617,7 +642,13 @@ function handleCancel_(body) {
       sheet.getRange(matchRowIdx, col.cancelReason + 1).setValue(sanitizeCell_(reason));
     }
 
+    SpreadsheetApp.flush();
+    const emailSent = sendClientReceipt_('cancel', {
+      bookingId: row[col.bookingId], clientEmail: row[col.clientEmail], clientName: row[col.clientName],
+      startDate: new Date(row[col.startIso]), serviceName: row[col.serviceName], staffName: row[col.staffName],
+    });
     return {
+      emailSent: emailSent,
       bookingId: String(row[col.bookingId] || bookingId),
       status: 'CANCELLED',
       cancelledAtIso: cancelledAtIso,
@@ -973,20 +1004,25 @@ function readActiveBookingsForStaffOnDate_(ss, staffId, dayStartMs, dayEndMs) {
   return busy;
 }
 
-function markBookingWaiverSigned_(ss, bookingId) {
-  const sheet = ss.getSheetByName('Bookings');
-  if (!sheet) return;
+function waiverBooking_(ss, bookingId) {
+  const sheet = ensureBookingsSheet_(ss);
   const rows = sheet.getDataRange().getValues();
-  if (rows.length < 2) return;
   const col = indexHeaders_(rows[0]);
-  if (col.bookingId === undefined || col.waiverSigned === undefined) return;
 
   for (let i = 1; i < rows.length; i++) {
     if (String(rows[i][col.bookingId] || '').trim().toLowerCase() === bookingId.toLowerCase()) {
-      sheet.getRange(i + 1, col.waiverSigned + 1).setValue(true);
-      break;
+      const row = rows[i];
+      if (row[col.status] !== 'CONFIRMED' || !toBool_(row[col.requiresWaiver], false)) {
+        throw new Error('This appointment does not accept a waiver.');
+      }
+      if (toBool_(row[col.waiverSigned], false)) throw new Error('This waiver is already on file.');
+      return {
+        bookingId: row[col.bookingId], clientEmail: row[col.clientEmail], clientName: row[col.clientName],
+        signedCell: sheet.getRange(i + 1, col.waiverSigned + 1),
+      };
     }
   }
+  throw new Error('Booking not found. Please check your confirmation.');
 }
 
 function ensureBookingsSheet_(ss) {
@@ -1093,42 +1129,130 @@ function saveSignatureToDrive_(signatureDataUrl, label) {
     const file = folder.createFile(blob);
     return file.getUrl();
   } catch (err) {
-    Logger.log('Drive signature save fallback: ' + err);
-    return 'SIGNED_PNG_RECEIVED';
+    throw new Error('Your signature could not be saved. Please try again or contact the spa.');
   }
 }
 
-function sendBookingConfirmationEmail_(config, info) {
-  try {
-    const formattedDate = Utilities.formatDate(info.startDate, info.tz, 'EEEE, MMMM d, yyyy');
-    const formattedTime = Utilities.formatDate(info.startDate, info.tz, 'h:mm a');
-    const subject = config.businessName + ' — Appointment Confirmed (' + info.bookingId + ')';
-    const body = [
-      'Hi ' + info.clientName + ',',
-      '',
-      'Your appointment at ' + config.businessName + ' is confirmed.',
-      '',
-      'Booking ID: ' + info.bookingId,
-      'Treatment: ' + info.serviceName + ' (' + info.durationMins + ' min · $' + info.price + ')',
-      'Esthetician: ' + info.staffName,
-      'Date & Time: ' + formattedDate + ' at ' + formattedTime,
-      'Location: 616 S Randolph St, Garrett, IN 46738 (Parking behind the building)',
-      '',
-      'Need to cancel or reschedule? Use your Booking ID (' + info.bookingId + ') and cancellation token (' + info.cancelToken + ') on our website, or call (260) 357-5544.',
-      'Please give at least 24 hours notice to avoid cancellation fees.',
-      '',
-      'We look forward to seeing you!',
-      config.businessName,
-    ].join('\n');
+// The sender address belongs to the Google account that runs the web app.
+// MailApp sets the display name and directs replies to the spa.
+const SPA_EMAIL = {
+  name: 'Wild Honey Spa',
+  replyTo: 'WildHoneySpa@yahoo.com',
+  phone: '(260) 357-5544',
+  address: '616 S Randolph Street, Garrett, IN 46738',
+  website: 'https://wildhoney-mocha.vercel.app/',
+};
 
-    MailApp.sendEmail({
-      to: info.clientEmail,
-      subject: subject,
-      body: body,
-    });
-  } catch (mailErr) {
-    // Non-fatal if MailApp quota or permission is unavailable
-    Logger.log('Email confirmation skipped: ' + mailErr);
+// Run once after pasting this update. Does not send mail or change any sheet.
+function checkEmailSetup() {
+  const quota = MailApp.getRemainingDailyQuota();
+  console.log('MailApp authorized. Remaining recipients today: ' + quota);
+  console.log('Display name: ' + SPA_EMAIL.name + '. Replies: ' + SPA_EMAIL.replyTo);
+}
+
+function escapeMail_(value) {
+  return String(value).replace(/[&<>"']/g, ch => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+  })[ch]);
+}
+
+function receiptContent_(kind, info, tz) {
+  const format = date => Utilities.formatDate(new Date(date), tz, 'EEEE, MMMM d, yyyy • h:mm a z');
+  const appointment = () => [
+    ['Treatment', info.serviceName], ['With', info.staffName],
+    ['Appointment', format(info.startDate)], ['Booking ID', info.bookingId]
+  ];
+  const bookLink = SPA_EMAIL.website + '#booking';
+  switch (kind) {
+    case 'book': {
+      const details = appointment();
+      details.splice(2, 0, ['Duration', info.durationMins + ' minutes']);
+      return {
+        title: 'Your appointment is confirmed',
+        message: 'We look forward to welcoming you to the spa. Parking is available behind the building.',
+        details,
+        note: (info.waiverRequired ? 'Please complete the digital waiver in your booking window. ' : '') +
+          'To cancel, use your booking ID and the email address you booked with. Please give at least 24 hours’ notice. Late cancellation fees may apply.',
+        button: 'Manage your appointment',
+        link: SPA_EMAIL.website + '?bookingId=' + encodeURIComponent(info.bookingId) + '#booking',
+      };
+    }
+    case 'intake':
+      return {
+        title: 'We received your intake form',
+        message: 'Thank you for sharing your skincare history and goals. Your form is ready for your esthetician to review before your visit.',
+        details: [['Intake reference', info.intakeId], ['Received', format(info.submittedAtIso)]],
+        note: 'If you already booked a visit, you’re all set with intake. If you still need an appointment, you can choose a time below. Please call us to update any health information.',
+        button: 'Book a visit', link: bookLink,
+      };
+    case 'waiver':
+      return {
+        title: 'Your signed waiver is on file',
+        message: 'Thank you for completing your digital waiver. We attached it to the appointment listed below.',
+        details: [['Booking ID', info.bookingId], ['Waiver reference', info.waiverId], ['Signed', format(info.signedAtIso)]],
+        note: 'Keep this receipt for your records. Please call us if anything changes before your visit.',
+        button: 'Get directions', link: 'https://www.google.com/maps/search/?api=1&query=' + encodeURIComponent(SPA_EMAIL.address),
+      };
+    case 'cancel':
+      return {
+        title: 'Your appointment was cancelled',
+        message: 'We cancelled the visit listed below. We’d be happy to see you another time.',
+        details: appointment(),
+        note: 'Our cancellation policy still applies. Please call us if you have questions about a fee or need help finding a new time.',
+        button: 'Choose another appointment', link: bookLink,
+      };
+    default: throw new Error('Unknown receipt type');
+  }
+}
+
+function buildReceipt_(kind, info, tz) {
+  const c = receiptContent_(kind, info, tz);
+  const brand = SPA_EMAIL;
+  const h = escapeMail_;
+  const first = String(info.clientName || '').trim().split(/\s+/)[0];
+  const greeting = /^[\p{L}\p{M}’'-]{1,40}$/u.test(first) ? 'Hi ' + first + ',' : 'Hello,';
+  const closing = 'Warmly,\nThe ' + brand.name + ' team';
+  const body = [
+    brand.name, c.title, greeting, c.message,
+    c.details.map(([label, value]) => label + '  ' + value).join('\n'),
+    c.note, c.button + '\n' + c.link, closing,
+    [brand.address, brand.phone, brand.replyTo].join('\n'),
+  ].join('\n\n');
+  const rows = c.details.map(([label, value]) =>
+    '<tr><th scope="row" align="left" style="padding:10px 8px 10px 0;border-bottom:1px solid #eadccb;color:#765035;font-size:13px">' +
+    h(label) + '</th><td style="padding:10px 0;border-bottom:1px solid #eadccb;font-size:15px">' +
+    h(value) + '</td></tr>').join('');
+  const htmlBody = `<!doctype html>
+<html lang="en"><body style="margin:0;background:#f5efe6;color:#39291f;font:16px/1.6 Arial,sans-serif">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0"><tr><td align="center" style="padding:22px 10px">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="max-width:560px;background:#fffbf4;border:1px solid #eadccb">
+<tr><td align="center" style="background:#39291f;padding:26px;color:#fffbf4;font:28px Georgia,serif;border-bottom:3px solid #c59655">${h(brand.name)}</td></tr>
+<tr><td style="padding:28px 24px;color:#39291f;font:16px/1.6 Arial,sans-serif">
+<h1 style="font:normal 29px/1.2 Georgia,serif;margin:0 0 24px">${h(c.title)}</h1>
+<p>${h(greeting)}</p><p>${h(c.message)}</p>
+<table width="100%" cellspacing="0" cellpadding="0" style="color:#39291f;font-family:Arial,sans-serif">${rows}</table>
+<p style="margin:22px 0">${h(c.note)}</p>
+<a href="${h(c.link)}" style="display:inline-block;background:#895120;color:#ffffff;padding:13px 21px;text-decoration:none;border-radius:5px;font-weight:bold">${h(c.button)}</a>
+<p style="margin:26px 0 0">${h(closing).replace('\n','<br>')}</p></td></tr>
+<tr><td align="center" style="background:#f1e5d6;padding:18px;color:#513826;font:14px/1.8 Arial,sans-serif">
+${h(brand.address)}<br><a style="color:#513826" href="tel:+12603575544">${h(brand.phone)}</a> &nbsp;·&nbsp;
+<a style="color:#513826" href="mailto:${h(brand.replyTo)}">${h(brand.replyTo)}</a></td></tr>
+</table></td></tr></table></body></html>`;
+  return { name: brand.name, replyTo: brand.replyTo, to: String(info.clientEmail).trim(),
+    subject: c.title + ' | ' + brand.name, body, htmlBody };
+}
+
+function sendClientReceipt_(kind, info) {
+  // A delivery failure must never tell the client to submit a saved form again.
+  try {
+    if (!isValidEmail_(info.clientEmail)) throw new Error('Invalid address');
+    const config = readConfig_(SpreadsheetApp.getActiveSpreadsheet());
+    MailApp.sendEmail(buildReceipt_(kind, info, config.timezone));
+    return true;
+  } catch (err) {
+    const ref = info.intakeId || info.waiverId || info.bookingId;
+    console.error('Email failed for ' + kind + ' ' + ref + '. Check MailApp authorization and quota.');
+    return false;
   }
 }
 
@@ -1142,7 +1266,7 @@ function validateSignatureDataUrl_(signatureDataUrl) {
 }
 
 function isValidEmail_(email) {
-  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(email || '').trim());
+  return /^[^\s@,;<>]+@[^\s@,;<>]+\.[^\s@,;<>]+$/.test(String(email || '').trim());
 }
 
 /**
