@@ -1,0 +1,14 @@
+{
+  "name": "wild-honey-spa",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "dev": "node server.js",
+    "start": "node server.js",
+    "lint": "node --check spa.js && node --check server.js && node --check booking-config.js && node --check booking-logic.js && node --check booking.js && node build.mjs --check",
+    "build": "node --check spa.js && node --check booking-config.js && node --check booking-logic.js && node --check booking.js && node build.mjs"
+  },
+  "dependencies": {
+    "express": "^5.3.0"
+  }
+}

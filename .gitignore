@@ -1,0 +1,27 @@
+.vercel/
+dist/
+node_modules/
+.env
+.env.*
+*.zip
+*.webm
+motion-preview/
+raw/
+*.log
+
+# Keep local references and concept reviews out of the public site.
+/ad.jpg
+/research.md
+/brand-plan.html
+/Wild-Honey-*.pdf
+/design-options.html
+/landing.css
+/meadow.html
+/ritual.html
+/skin.html
+/site-*.jpg
+/Wild-Honey-*.jpg
+/assets/*-phone.jpg
+/assets/*-preview.jpg
+/assets/logo-2.png
+/assets/logo-3-bee.png
