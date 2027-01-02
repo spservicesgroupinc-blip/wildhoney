@@ -20,7 +20,7 @@ function include(path) {
 for (const [page, html] of pages) {
   const ids = [...html.matchAll(/\sid="([^"]+)"/g)].map(m => m[1])
   if (new Set(ids).size !== ids.length) throw Error('Duplicate ID in ' + page)
-  for (const [, link] of html.matchAll(/\s(?:href|src)="([^"]+)"/g)) {
+  for (const [, link] of html.matchAll(/\s(?:href|src|data-src)="([^"]+)"/g)) {
     if (/^(https:|mailto:|tel:)/.test(link)) {
       new URL(link)
     } else if (link.startsWith('#') || link.startsWith('/#')) {

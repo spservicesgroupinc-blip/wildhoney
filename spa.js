@@ -32,10 +32,28 @@ const categories=one('.categories')
 const catalogBody=one('.catalog-body')
 const back=one('.back')
 const options=all('.categories button')
+function loadPhoto(image){
+  if(!image.hasAttribute('src')) image.src=image.dataset.src
+}
+
+// Native lazy loading can fetch the next section before the first frame.
+const sectionPhotos=all('main img[data-src]:not(.film img)')
+if('IntersectionObserver' in window){
+  const nearby=new IntersectionObserver(entries=>{
+    for(const entry of entries){
+      if(!entry.isIntersecting) continue
+      loadPhoto(entry.target)
+      nearby.unobserve(entry.target)
+    }
+  },{rootMargin:'0px 0px -1px 0px'})
+  sectionPhotos.forEach(image=>nearby.observe(image))
+}else sectionPhotos.forEach(loadPhoto)
+
 const spreads=all('.lookbook img')
 function featureOption(button){
-  const index=options.indexOf(button)
-  spreads.forEach((image,i)=>image.classList.toggle('chosen',i===Math.max(0,index)))
+  const index=Math.max(0,options.indexOf(button))
+  if(spreads[index]?.getClientRects().length) loadPhoto(spreads[index])
+  spreads.forEach((image,i)=>image.classList.toggle('chosen',i===index))
 }
 // Derive ranges from the price rows so summaries cannot drift from the menu.
 for (const group of groups) {
@@ -111,8 +129,12 @@ function openServices(){
   search.value=''
   filter()
   services.showModal()
+  featureOption(category)
   pauseForServices()
 }
+if('ResizeObserver' in window) new ResizeObserver(([entry])=>{
+  if(services.open && entry.contentRect.width) loadPhoto(one('.lookbook .chosen'))
+}).observe(one('.lookbook'))
 all('a[href="#services"]').forEach(link=>link.onclick=e=>{
   e.preventDefault()
   openServices()
@@ -171,7 +193,11 @@ function setupHero(){
     hero.classList.toggle('still',!running)
     play.setAttribute('aria-label',paused?'Play slideshow':'Pause slideshow')
     play.classList.toggle('paused',paused)
-    if(running) clock.play()
+    if(!clock) return
+    if(running){
+      loadPhoto(images[(active+1)%images.length])
+      clock.play()
+    }
     else clock.pause()
   }
   function startClock(){
@@ -185,11 +211,12 @@ function setupHero(){
   async function show(index){
     requested=index
     const next=images[index]
+    loadPhoto(next)
     try { await next.decode() } catch {
       if(requested!==index) return
       selectors[index].disabled=true
       const alternate=selectors.findIndex((button,i)=>i!==active && !button.disabled)
-      if(alternate<0) { controls.hidden=true; clock.cancel(); return }
+      if(alternate<0) { controls.hidden=true; clock?.cancel(); return }
       return show(alternate)
     }
     if(requested!==index) return
@@ -218,7 +245,8 @@ function setupHero(){
   pauseForServices=sync
   services.addEventListener("close",sync)
   controls.hidden=false
-  startClock()
+  // Begin the first interval only after the opening photo is ready.
+  show(0)
 }
 setupHero()
 if(location.hash==='#services') openServices()

@@ -934,6 +934,19 @@
   }
 
   // Rendering helpers (strictly safe DOM creation — zero innerHTML!)
+  // The header is rebuilt on each step. Observe its stable container once.
+  let logoInRange = !('IntersectionObserver' in window);
+  if (!logoInRange) {
+    const observer = new IntersectionObserver(([entry]) => {
+      if (!entry.isIntersecting) return;
+      observer.disconnect();
+      logoInRange = true;
+      const logo = root.querySelector('.booking-logo');
+      if (logo) logo.src = logo.dataset.src;
+    }, { rootMargin: '240px' });
+    observer.observe(root);
+  }
+
   function renderHeader() {
     const bizName = (state.config && state.config.businessName) || 'Wild Honey Spa';
     const safeLogo = Logic.validateSafeUrl(state.config && state.config.logoUrl, { allowRelative: true });
@@ -945,7 +958,10 @@
       el(
         'div',
         { className: 'booking-brand-row' },
-        safeLogo ? el('img', { className: 'booking-logo', src: safeLogo, alt: bizName, referrerPolicy: 'no-referrer' }) : null,
+        safeLogo ? el('img', {
+          className: 'booking-logo', alt: bizName, referrerPolicy: 'no-referrer',
+          [logoInRange ? 'src' : 'data-src']: safeLogo,
+        }) : null,
         el('h2', null, 'Reserve ', el('em', { text: 'your visit.' }))
       ),
       el('p', {
